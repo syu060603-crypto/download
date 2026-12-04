@@ -72,5 +72,6 @@ android {
 }
 
 dependencies {
-    // 仅用系统 WebView，无第三方依赖
+    // 仅 FileProvider 需要（自更新安装 APK 用）；core 是 AndroidX 最小依赖
+    implementation 'androidx.core:core:1.13.1'
 }

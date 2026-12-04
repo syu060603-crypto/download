@@ -51,7 +51,7 @@ public class MainActivity extends Activity {
     private static final int PORT = DownloadService.PORT;
     private static final String PROJECT = "nodejs-project";
     /** 改动 assets/nodejs-project 里的任何文件后，把这个数字 +1，升级时才会覆盖旧文件 */
-    private static final int ASSET_VERSION = 9;
+    private static final int ASSET_VERSION = 10;
 
     private WebView webView;
     private LinearLayout splash;
@@ -71,6 +71,29 @@ public class MainActivity extends Activity {
         copyProjectIfNeeded();
         DownloadService.start(this);
         waitAndLoad();
+
+        // 启动时自动检查更新：延迟 3 秒，避开本地服务启动和首屏渲染
+        main.postDelayed(this::checkUpdate, 3000);
+    }
+
+    /** 检查 GitHub 上的新版本；静默无更新，仅在有新版本时弹窗 */
+    private void checkUpdate() {
+        Updater.check(this, new Updater.CheckCallback() {
+            @Override
+            public void onUpdate(Updater.Info info) {
+                Updater.prompt(MainActivity.this, info);
+            }
+
+            @Override
+            public void onNoUpdate() {
+                Log.d(TAG, "已是最新版本");
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.w(TAG, "检查更新失败：" + message);
+            }
+        });
     }
 
     // ---------------------------------------------------------------- UI
@@ -331,6 +354,33 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String version() {
             return "2.0.0";
+        }
+
+        /** 前端「检查更新」按钮调用：有更新弹窗，无更新给提示 */
+        @JavascriptInterface
+        public void checkUpdate() {
+            Updater.check(MainActivity.this, new Updater.CheckCallback() {
+                @Override
+                public void onUpdate(Updater.Info info) {
+                    Updater.prompt(MainActivity.this, info);
+                }
+
+                @Override
+                public void onNoUpdate() {
+                    toast("已是最新版本");
+                }
+
+                @Override
+                public void onError(String message) {
+                    toast("检查更新失败：" + message);
+                }
+            });
+        }
+
+        /** 当前 versionCode，前端可显示 */
+        @JavascriptInterface
+        public int versionCode() {
+            return Updater.currentVersionCode(MainActivity.this);
         }
     }
 

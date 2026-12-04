@@ -5,6 +5,10 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+# 创建 Release 需要写权限（默认 GITHUB_TOKEN 是只读）
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -111,6 +115,18 @@ jobs:
           unzip -o gradle.zip
           echo "$PWD/gradle-8.9/bin" >> "$GITHUB_PATH"
 
+      # 自动递增版本号：用 GitHub 运行序号当 versionCode（保证每次构建都变大，
+      # 否则 App 端比较不出新旧），versionName 用 «日期-运行号» 便于识别。
+      # 本机 build.gradle 里写死的版本号会被这里覆盖，不影响本地开发。
+      - name: Stamp version code
+        run: |
+          VC=$((1000 + GITHUB_RUN_NUMBER))
+          VN="$(date +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          echo "versionCode=$VC versionName=$VN"
+          sed -i -E "s/^([[:space:]]*)versionCode [0-9]+/\1versionCode $VC/" app/build.gradle
+          sed -i -E "s/^([[:space:]]*)versionName \"[^\"]*\"/\1versionName \"$VN\"/" app/build.gradle
+          grep -E 'versionCode|versionName' app/build.gradle
+
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
@@ -144,11 +160,21 @@ jobs:
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+      # App 自更新从 Release 拿包（artifact 需登录且 90 天过期，不能用于公开更新）。
+      # tag 用纯数字版本号，App 端直接解析比较；每次构建覆盖同名 Release。
+      - name: Publish Release for in-app updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VC=$((1000 + GITHUB_RUN_NUMBER))
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          cp "$APK" "vodbox-$VC.apk"
+          gh release delete "$VC" --yes >/dev/null 2>&1 || true
+          gh release create "$VC" "vodbox-$VC.apk" \
+            --title "VodBox $VC" \
+            --notes "自动构建 $(date +'+%Y-%m-%d %H:%M') · commit ${GITHUB_SHA::7} · versionCode $VC" \
+            --target "$GITHUB_SHA"
+          echo "Released tag $VC"
 
       # 如需「正式签名版」，取消下面这段注释并配置仓库 Secrets 后改用 assembleRelease
       # - name: Build release APK
