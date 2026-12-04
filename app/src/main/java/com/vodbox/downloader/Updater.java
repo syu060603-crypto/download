@@ -2,15 +2,22 @@ package com.vodbox.downloader;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
@@ -24,6 +31,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -157,16 +165,16 @@ public final class Updater {
                 .show();
     }
 
-    /** 异步下载 APK 到私有目录，完成后拉起安装 */
+    /** 异步下载 APK 到私有目录，显示进度，完成后拉起安装 */
     public static void downloadAndInstall(Activity activity, Info info) {
-        Toast.makeText(activity, "开始下载更新包…", Toast.LENGTH_SHORT).show();
+        File dir = new File(activity.getFilesDir(), "update");
+        if (!dir.exists() && !dir.mkdirs()) {
+            fail(activity, "无法创建更新目录");
+            return;
+        }
+        final File apk = new File(dir, "update.apk");
+        showProgress(activity, apk);
         POOL.execute(() -> {
-            File dir = new File(activity.getFilesDir(), "update");
-            if (!dir.exists() && !dir.mkdirs()) {
-                fail(activity, "无法创建更新目录");
-                return;
-            }
-            File apk = new File(dir, "update.apk");
             try {
                 HttpURLConnection cn = (HttpURLConnection) new URL(info.downloadUrl).openConnection();
                 cn.setInstanceFollowRedirects(true);
@@ -179,6 +187,7 @@ public final class Updater {
                     throw new IllegalStateException("下载失败 HTTP " + sc);
                 }
                 long contentLength = cn.getContentLengthLong();
+                long lastUi = 0;
                 try (InputStream in = new BufferedInputStream(cn.getInputStream());
                      FileOutputStream out = new FileOutputStream(apk)) {
                     byte[] buf = new byte[64 * 1024];
@@ -187,8 +196,14 @@ public final class Updater {
                     while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
                         total += n;
+                        long now = SystemClock.elapsedRealtime();
+                        if (now - lastUi >= 150 || (contentLength > 0 && total >= contentLength)) {
+                            lastUi = now;
+                            publishProgress(activity, total, contentLength);
+                        }
                     }
                     out.flush();
+                    publishProgress(activity, total, contentLength);
                     if (contentLength > 0 && total < contentLength) {
                         throw new IllegalStateException("下载不完整：" + total + "/" + contentLength);
                     }
@@ -197,12 +212,147 @@ public final class Updater {
                 if (!apk.exists() || apk.length() < 1024 * 1024) {
                     throw new IllegalStateException("安装包过小，可能下载异常");
                 }
-                activity.runOnUiThread(() -> install(activity, apk));
+                activity.runOnUiThread(() -> {
+                    dismissProgress();
+                    if (!sameSignature(activity, apk)) {
+                        showSignatureMismatch(activity, info);
+                        return;
+                    }
+                    install(activity, apk);
+                });
             } catch (Exception e) {
                 Log.w(TAG, "download failed: " + e.getMessage());
                 fail(activity, "更新下载失败：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
             }
         });
+    }
+
+    // ---------------------------------------------------------------- 下载进度
+
+    private static AlertDialog progressDialog;
+    private static ProgressBar progressBar;
+    private static TextView progressText;
+
+    private static void showProgress(Activity activity, File apk) {
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing()) return;
+            int pad = (int) (18 * activity.getResources().getDisplayMetrics().density);
+            LinearLayout box = new LinearLayout(activity);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(pad, pad / 2, pad, 0);
+
+            progressText = new TextView(activity);
+            progressText.setText("正在连接下载服务器…");
+            progressText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            box.addView(progressText);
+
+            progressBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+            progressBar.setMax(100);
+            progressBar.setProgress(0);
+            progressBar.setIndeterminate(true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = pad / 2;
+            box.addView(progressBar, lp);
+
+            TextView path = new TextView(activity);
+            path.setText("保存到应用私有目录：\n" + apk.getAbsolutePath());
+            path.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            path.setTextColor(0xFF888888);
+            path.setPadding(0, pad / 2, 0, 0);
+            box.addView(path);
+
+            progressDialog = new AlertDialog.Builder(activity)
+                    .setTitle("正在下载更新包")
+                    .setView(box)
+                    .setCancelable(false)
+                    .create();
+            progressDialog.show();
+        });
+    }
+
+    private static void publishProgress(Activity activity, long done, long total) {
+        int pct = total > 0 ? (int) Math.min(100, done * 100 / total) : 0;
+        activity.runOnUiThread(() -> {
+            if (progressBar == null || progressText == null) return;
+            if (total > 0) {
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(pct);
+                progressText.setText(pct + "%  ·  " + fmtSize(done) + " / " + fmtSize(total));
+            } else {
+                progressBar.setIndeterminate(true);
+                progressText.setText("已下载 " + fmtSize(done));
+            }
+        });
+    }
+
+    /** 必须在主线程调用 */
+    private static void dismissProgress() {
+        try {
+            if (progressDialog != null) progressDialog.dismiss();
+        } catch (Exception e) {
+            /* noop */
+        }
+        progressDialog = null;
+        progressBar = null;
+        progressText = null;
+    }
+
+    private static String fmtSize(long n) {
+        if (n < 1024) return n + " B";
+        double v = n;
+        String[] units = {"KB", "MB", "GB"};
+        for (String unit : units) {
+            v /= 1024;
+            if (v < 1024) return String.format(java.util.Locale.US, "%.1f %s", v, unit);
+        }
+        return String.format(java.util.Locale.US, "%.1f TB", v / 1024);
+    }
+
+    // ---------------------------------------------------------------- 签名检查
+
+    /** 下载包的签名必须与已安装版本一致，否则系统会拒绝覆盖安装 */
+    @SuppressWarnings("deprecation")
+    private static boolean sameSignature(Activity activity, File apk) {
+        try {
+            PackageManager pm = activity.getPackageManager();
+            PackageInfo installed = pm.getPackageInfo(activity.getPackageName(), PackageManager.GET_SIGNATURES);
+            PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+            if (installed == null || archive == null ||
+                    installed.signatures == null || archive.signatures == null ||
+                    installed.signatures.length == 0 || archive.signatures.length == 0) {
+                return true; // 系统未返回签名信息时交给安装器判断
+            }
+            return Arrays.equals(installed.signatures[0].toByteArray(), archive.signatures[0].toByteArray());
+        } catch (Exception e) {
+            Log.w(TAG, "signature check failed: " + e.getMessage());
+            return true;
+        }
+    }
+
+    private static void showSignatureMismatch(Activity activity, Info info) {
+        new AlertDialog.Builder(activity)
+                .setTitle("签名不一致，无法覆盖安装")
+                .setMessage("更新包与手机里当前版本的签名不同，系统会拒绝安装。\n\n"
+                        + "请先复制下载地址，卸载当前 App，再用浏览器打开地址重新安装这次的新版本。"
+                        + "这一步只需做一次，之后就能正常自动更新。\n\n"
+                        + "卸载只会清除 App 内的任务记录和临时文件，"
+                        + "「下载/VodBox」里已经保存的视频不会受影响。")
+                .setPositiveButton("复制下载地址", (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("VodBox 更新地址", info.downloadUrl));
+                    Toast.makeText(activity, "下载地址已复制，请卸载后到浏览器粘贴下载", Toast.LENGTH_LONG).show();
+                })
+                .setNeutralButton("去卸载", (d, w) -> {
+                    try {
+                        activity.startActivity(new Intent(Intent.ACTION_DELETE,
+                                Uri.parse("package:" + activity.getPackageName())));
+                    } catch (Exception e) {
+                        Toast.makeText(activity, "请手动到系统设置里卸载本应用", Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     /** 拉起系统安装器（必须在主线程调用） */
@@ -241,7 +391,10 @@ public final class Updater {
     }
 
     private static void fail(Activity activity, String msg) {
-        activity.runOnUiThread(() -> Toast.makeText(activity, msg, Toast.LENGTH_LONG).show());
+        activity.runOnUiThread(() -> {
+            dismissProgress();
+            Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
+        });
     }
 
     private static byte[] readAll(InputStream in) throws Exception {

@@ -32,13 +32,27 @@ android {
         }
     }
 
+    // 固定签名：CI 每次都是全新 runner，默认 debug.keystore 每次重新生成，
+    // 导致新 APK 与已安装版本签名不同、无法覆盖升级。这里统一使用仓库内固定的
+    // 个人签名证书。仅用于自用分发，请勿把该证书复用到其他应用。
+    signingConfigs {
+        stable {
+            storeFile file("vodbox-signing.jks")
+            storePassword System.getenv("VODBOX_STORE_PASSWORD") ?: "VodBox-2026-Sign-9f3a7c"
+            keyAlias "vodbox"
+            keyPassword System.getenv("VODBOX_KEY_PASSWORD") ?: "VodBox-2026-Sign-9f3a7c"
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig signingConfigs.stable
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {
-            // 调试用，不影响功能
+            // 调试包也使用固定签名，否则 CI 产物无法覆盖安装旧版本
+            signingConfig signingConfigs.stable
         }
     }
 
