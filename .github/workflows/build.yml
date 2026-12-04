@@ -161,10 +161,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # App 自更新从 Release 拿包（artifact 需登录且 90 天过期，不能用于公开更新）。
-      # tag 用纯数字版本号，App 端直接解析比较；每次构建覆盖同名 Release。
-      - name: Publish Release for in-app updates
+      # tag 用纯数字版本号，App 端直接解析比较；保留最近 3 个正式 Release。
+      - name: Publish Release and prune old releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           VC=$((1000 + GITHUB_RUN_NUMBER))
           APK=app/build/outputs/apk/debug/app-debug.apk
@@ -175,6 +176,18 @@ jobs:
             --notes "自动构建 $(date +'+%Y-%m-%d %H:%M') · commit ${GITHUB_SHA::7} · versionCode $VC" \
             --target "$GITHUB_SHA"
           echo "Released tag $VC"
+
+          # 只清理本应用的纯数字 tag，避免误删其他 Release。
+          # versionCode 随 GITHUB_RUN_NUMBER 单调递增，因此按数字倒序即构建时间倒序。
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | select(.tag_name | test("^[0-9]+$")) | .tag_name' \
+            | sort -nr \
+            | tail -n +4 \
+            | while read -r OLD_TAG; do
+                echo "Pruning old release $OLD_TAG"
+                gh release delete "$OLD_TAG" --cleanup-tag --yes \
+                  || echo "WARN: failed to delete old release $OLD_TAG"
+              done
 
       # 如需「正式签名版」，取消下面这段注释并配置仓库 Secrets 后改用 assembleRelease
       # - name: Build release APK
