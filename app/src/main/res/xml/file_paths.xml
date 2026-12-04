@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  FileProvider 路径白名单：只暴露 App 私有目录里的 downloads/update.apk。
-  安装更新时把该文件转成 content:// URI 交给系统安装器，
+  FileProvider 路径白名单：私有目录和 Downloads 下固定的更新包路径。
+  安装更新时把文件转成 content:// URI 交给系统安装器，
   避免 Android 7+ 直接暴露 file:// 抛 FileUriExposedException。
 -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <files-path name="updates" path="update/" />
+    <!-- Android 9 及以下的公共下载目录；10+ 直接使用 MediaStore 返回的 content URI -->
+    <external-path name="legacy_update" path="Download/VodBox/安装包/" />
 </paths>
