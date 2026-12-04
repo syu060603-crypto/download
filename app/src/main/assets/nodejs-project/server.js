@@ -486,8 +486,12 @@ const server = http.createServer(async (req, res) => {
     m = /^\/api\/job\/([^/]+)$/.exec(p);
     if (m && req.method === 'DELETE') {
       const withFiles = q.get('files') === '1';
-      jobsMgr.remove(m[1], withFiles);
-      return json(res, 200, { ok: true });
+      const removed = jobsMgr.remove(m[1], withFiles);
+      if (!removed) return json(res, 404, { error: '任务不存在' });
+      // 立即推送一次，避免删除后客户端还停留在 400ms 防抖窗口内的旧列表。
+      pushJobs();
+      // 同时把最新快照直接返回，客户端无需再发一次 GET。
+      return json(res, 200, { ok: true, jobs: jobsMgr.list(), active: jobsMgr.activeCount() });
     }
 
     m = /^\/api\/file\/([^/]+)\/(\d+)$/.exec(p);

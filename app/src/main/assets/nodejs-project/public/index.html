@@ -1124,12 +1124,17 @@ html[data-theme="dark"] .act.dan{border-color:#5a2a2d}
         ok: '删除任务',
         danger: true
       });
+      if (!ok) return;
       try {
-        await api('/api/job/' + j.id + '?files=' + (ok ? '1' : '0'), { method: 'DELETE' });
+        var d = await api('/api/job/' + j.id + '?files=1', { method: 'DELETE' });
+        // 先本地移除再渲染，避免拿旧 S.jobs 重绘时把刚删的任务又建回来。
+        S.jobs = Array.isArray(d.jobs) ? d.jobs : (S.jobs || []).filter(function (x) { return x.id !== j.id; });
         delete jobNodes[j.id];
-        toast(ok ? '任务和文件已删除' : '任务已移除');
+        delete S.expanded[j.id];
         switchJobFilter('all');
-        refreshJobs();
+        // 兼容旧版服务端：没有返回快照时再主动拉一次。
+        if (!Array.isArray(d.jobs)) await refreshJobs();
+        toast('任务和文件已删除', 'ok');
       } catch (e) { toast('删除失败：' + e.message, 'err'); }
       return;
     }
