@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
         }
 
         copyProjectIfNeeded();
+        Updater.cleanupStaleDownload(this);
         DownloadService.start(this);
         waitAndLoad();
 

@@ -55,6 +55,9 @@ public final class Updater {
 
     private static final ExecutorService POOL = Executors.newSingleThreadExecutor();
 
+    /** 更新包固定覆盖同一个文件；启动时清掉超过 10 分钟的旧包，避免长期占空间 */
+    private static final long STALE_APK_MS = 10 * 60 * 1000L;
+
     /** 检查到的更新信息 */
     public static final class Info {
         public final int versionCode;
@@ -79,6 +82,24 @@ public final class Updater {
     }
 
     private Updater() {
+    }
+
+    /**
+     * 清理上一次更新留下的安装包。
+     * 下载始终写同一个 files/update/update.apk，不会按版本累积；
+     * 这里只删除超过 10 分钟的旧文件，避免误删正在交给系统安装器的包。
+     */
+    public static void cleanupStaleDownload(Context context) {
+        POOL.execute(() -> {
+            try {
+                File apk = new File(new File(context.getFilesDir(), "update"), "update.apk");
+                if (apk.isFile() && System.currentTimeMillis() - apk.lastModified() > STALE_APK_MS) {
+                    apk.delete();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "cleanup update apk failed: " + e.getMessage());
+            }
+        });
     }
 
     /** 本机 versionCode（即 build.gradle 被 CI 覆盖后编译进去的值） */
@@ -215,6 +236,8 @@ public final class Updater {
                 activity.runOnUiThread(() -> {
                     dismissProgress();
                     if (!sameSignature(activity, apk)) {
+                        // 签名不一致的包无法安装，直接删掉释放空间
+                        apk.delete();
                         showSignatureMismatch(activity, info);
                         return;
                     }
@@ -222,6 +245,12 @@ public final class Updater {
                 });
             } catch (Exception e) {
                 Log.w(TAG, "download failed: " + e.getMessage());
+                // 删除半截文件，避免残留
+                try {
+                    if (apk.exists()) apk.delete();
+                } catch (Exception ignored) {
+                    /* noop */
+                }
                 fail(activity, "更新下载失败：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
             }
         });
@@ -256,7 +285,7 @@ public final class Updater {
             box.addView(progressBar, lp);
 
             TextView path = new TextView(activity);
-            path.setText("保存到应用私有目录：\n" + apk.getAbsolutePath());
+            path.setText("保存到应用私有目录（同名文件，每次覆盖，不会累积）：\n" + apk.getAbsolutePath());
             path.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             path.setTextColor(0xFF888888);
             path.setPadding(0, pad / 2, 0, 0);
