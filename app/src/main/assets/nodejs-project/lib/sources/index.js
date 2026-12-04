@@ -13,9 +13,10 @@
 const CFG = require('../../config');
 const xckcdy = require('./xckcdy');
 const zip0 = require('./zip0');
+const kanju9 = require('./kanju9');
 
 // 顺序即优先级：合并去重时保留高优先级来源的结果
-const ALL = [xckcdy, zip0];
+const ALL = [xckcdy, zip0, kanju9];
 
 function listSources() {
   return ALL.map((s) => ({

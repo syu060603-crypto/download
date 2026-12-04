@@ -184,8 +184,7 @@ header.top.scrolled{border-bottom-color:var(--line)}
 .desc.open{-webkit-line-clamp:unset}
 .more{font-size:12.5px;color:var(--accent);margin-bottom:14px}
 
-.lines{display:flex;gap:8px;overflow-x:auto;padding-bottom:10px;margin-bottom:6px;scrollbar-width:none}
-.lines::-webkit-scrollbar{display:none}
+.lines{display:flex;flex-wrap:wrap;gap:8px;padding-bottom:6px;margin-bottom:6px}
 .line{flex:none;padding:7px 14px;border-radius:10px;background:var(--surface);border:1px solid var(--line);font-size:13px;color:var(--text-2);transition:.15s}
 .line.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 
@@ -644,7 +643,7 @@ html[data-theme="dark"] .act.dan{border-color:#5a2a2d}
     }
   }
 
-  var SRC_NAMES = { xckcdy: '星辰', zip0: 'ZIP0' };
+  var SRC_NAMES = { xckcdy: '星辰', zip0: 'ZIP0', kanju9: '看剧AI' };
   function srcName(s) { return (SRC_NAMES[s] || s || '').toUpperCase(); }
 
   function renderSrcChips() {

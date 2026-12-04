@@ -212,7 +212,94 @@ function writeJson(file, obj) {
  * @param {object} opts { concurrency, signal, onProgress, quality, resume, stripAds }
  * @returns {Promise<{total,bytes,segments,bandwidth,resumed,ads}>}
  */
+/**
+ * 直链媒体（mp4）下载：看剧AI 的部分官方线路返回的是完整 mp4 文件，
+ * 不是 m3u8 播放列表。流式写盘，不占内存；没有分片级别的断点续传。
+ */
+async function downloadDirect(url, outFile, opts = {}) {
+  const http = require('http');
+  const https = require('https');
+  const onProgress = opts.onProgress || function () {};
+
+  function fetchOnce(target, depth) {
+    return new Promise((resolve, reject) => {
+      let u;
+      try {
+        u = new URL(target);
+      } catch (e) {
+        return reject(new Error('媒体地址非法'));
+      }
+      const mod = u.protocol === 'http:' ? http : https;
+      const req = mod.get(
+        target,
+        // 部分直链（看剧AI 官方线路）带任何 Referer 都会 403，这里刻意不发送
+        { headers: { 'User-Agent': CFG.UA, Accept: '*/*' } },
+        (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume();
+            if (depth > 4) return reject(new Error('媒体地址重定向次数过多'));
+            return fetchOnce(new URL(res.headers.location, target).toString(), depth + 1).then(
+              resolve,
+              reject
+            );
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            res.resume();
+            return reject(new Error('媒体 HTTP ' + res.statusCode));
+          }
+          resolve(res);
+        }
+      );
+      req.setTimeout(CFG.SEGMENT_TIMEOUT, () => req.destroy(new Error('媒体请求超时')));
+      req.on('error', reject);
+      if (opts.signal) {
+        if (opts.signal.aborted) return req.destroy(new Error('已取消'));
+        opts.signal.addEventListener('abort', () => req.destroy(new Error('已取消')), { once: true });
+      }
+    });
+  }
+
+  const res = await fetchOnce(url, 0);
+  const total = parseInt(res.headers['content-length'], 10) || 0;
+  const ws = fs.createWriteStream(outFile);
+  let bytes = 0;
+  let lastAt = 0;
+  let lastBytes = 0;
+
+  res.on('data', (c) => {
+    bytes += c.length;
+    const now = Date.now();
+    if (now - lastAt >= 500) {
+      const speed = Math.max(0, Math.round(((bytes - lastBytes) * 1000) / (now - lastAt || 1)));
+      lastAt = now;
+      lastBytes = bytes;
+      onProgress({
+        done: total ? Math.min(1, bytes / total) : 0,
+        total: total ? 1 : 0,
+        bytes,
+        speed,
+        eta: speed && total ? Math.round((total - bytes) / speed) : 0,
+        ads: null,
+      });
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    res.pipe(ws);
+    res.on('error', reject);
+    ws.on('error', reject);
+    ws.on('finish', resolve);
+  });
+  if (!bytes) throw new Error('媒体内容为空');
+  onProgress({ done: 1, total: 1, bytes, speed: 0, eta: 0, ads: null });
+  return { total: 1, bytes, segments: 1, bandwidth: 0, resumed: false, ads: null };
+}
+
 async function downloadEpisode(m3u8Url, outFile, opts = {}) {
+  // 非 m3u8（看剧AI 官方线路的 mp4 直链）走流式下载
+  if (!/\.m3u8(?:\?|$)/i.test(String(m3u8Url || ''))) {
+    return downloadDirect(m3u8Url, outFile, opts);
+  }
   const concurrency = Math.max(1, Math.min(opts.concurrency || CFG.SEGMENT_CONCURRENCY, 64));
   const onProgress = opts.onProgress || function () {};
   const signal = opts.signal || null;

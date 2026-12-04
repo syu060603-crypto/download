@@ -170,7 +170,9 @@ function once(urlStr, opts) {
           return;
         }
 
-        if (sc !== 200 && sc !== 206) {
+        // 站点的部分接口（如看剧AI 的 resolve-line）会返回 201/202，
+        // 只要落在 2xx 就是成功，不能因为状态码不是 200 就判失败。
+        if (sc < 200 || sc >= 300) {
           res.resume();
           const err = new Error('HTTP ' + sc + ' <- ' + urlStr);
           err.status = sc;

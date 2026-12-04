@@ -24,7 +24,10 @@ function envBool(k, d) {
   return !/^(0|false|no|off)$/i.test(String(v));
 }
 
-const SITE = envStr('APP_SITE', 'https://www.xckcdy.com').replace(/\/+$/, '');
+// 站方域名已由 xckcdy.com 切换到 xcckdy.com（字母顺序 c/k 互换）。
+// 旧域名的 DNS 已指向 Facebook，直接访问会失败；这里必须指向新域名，
+// 搜索/详情/播放脚本的候选地址都由它派生。
+const SITE = envStr('APP_SITE', 'https://www.xcckdy.com').replace(/\/+$/, '');
 
 /** 站点可能在不同域名/子域间切换，作为故障转移候选 */
 function siteCandidates() {
@@ -123,10 +126,17 @@ module.exports = {
 
   // ---------------------------------------------------------------- 多源播放
   // 除主站外还聚合了以下来源，搜索时并发查询、合并去重、标注来源。
-  // 每个源都能用环境变量单独开关：APP_SRC_ZIP0 / APP_SRC_XCKCDY
+  // 每个源都能用环境变量单独开关：APP_SRC_ZIP0 / APP_SRC_XCKCDY / APP_SRC_KANJU9
   ZIP0_BASE: envStr('APP_ZIP0_BASE', 'https://zip0.com').replace(/\/+$/, ''),
+  KANJU9_BASE: envStr('APP_KANJU9_BASE', 'https://kanju9.com').replace(/\/+$/, ''),
+  // 签名密钥来自前端 bundle；站方改版后可用环境变量覆盖，无需改代码
+  KANJU9_SECRET: envStr(
+    'APP_KANJU9_SECRET',
+    '557d0e4ae929f438da6bd84412374e6086b8af09b3fed54bf22601d5bf8c54a0'
+  ),
   SRC_XCKCDY_ENABLED: envBool('APP_SRC_XCKCDY', true),
   SRC_ZIP0_ENABLED: envBool('APP_SRC_ZIP0', true),
+  SRC_KANJU9_ENABLED: envBool('APP_SRC_KANJU9', true),
   // 单个来源搜索的超时与总上限，避免一个慢源拖住整个搜索
   SOURCE_SEARCH_TIMEOUT: envInt('APP_SRC_SEARCH_TIMEOUT', 15000),
 
