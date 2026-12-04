@@ -15,25 +15,50 @@
  *           poster:"https://...jpg"
  *           episodes:[{name:"第01集",url:"https://.../index.m3u8"}, ...]
  *
- * 所以本源不需要沙箱解析脚本——搜索走 JSON API，详情/播放地址直接从
- * watch 页面流里抠出来，m3u8 在详情阶段就已经拿全，resolve 只是查缓存。
+ * 多线路模式（与星辰、看剧AI 一致）：
+ *   同一部剧在 zip0 里往往有 5~9 个采集源，搜索接口会把它们当成独立条目
+ *   返回。这里按「标题 + 年份」合并成一条搜索结果，所有采集源收进同一个
+ *   详情里，每条采集源一个 group（pid = 候选源下标），由用户自己选线路。
  *
- * 内部 id 约定："<采集源别名>:<视频id>"，如 "mdzy:16302"。
+ *   内部 id 约定："<源:视频id>~<源:视频id>~..."，如
+ *   "ruyi:8148~bfzy:68296~ffzy:66696"。只有单个源时就是 "mdzy:16302"，
+ *   与旧版本历史记录兼容。
+ *
+ * 本源不需要沙箱解析脚本：搜索走 JSON API，各线路的分集 m3u8 直接从
+ * watch 页面流里抠出来，resolve 只是查缓存。
  */
 const CFG = require('../../config');
 const { getText } = require('../http');
 
 const BASE = CFG.ZIP0_BASE;
 
-// 详情缓存：id -> { title, pic, meta, episodes:[{epid,name,url}] }
+// 单部剧最多展开多少条线路，避免极端情况把详情拖慢
+const MAX_LINES = 12;
+// 主线出来后，其他线路最多再等这么久；没赶上的先占位，点它时再补
+const LINE_GRACE_MS = 2000;
+
+// 线路缓存：'src:vid' -> { ts, data }
+const watchCache = new Map();
+const watchInflight = new Map();
+const WATCH_CACHE_MAX = 200;
+const WATCH_TTL = 30 * 60 * 1000;
+
+// 详情缓存：合并后的长 id -> 完整 detail
 const detailCache = new Map();
 const DETAIL_CACHE_MAX = 120;
 const DETAIL_CACHE_TTL = 30 * 60 * 1000;
 
-function parseId(id) {
-  const m = /^([A-Za-z0-9_-]+):(\d+)$/.exec(String(id || ''));
-  if (!m) throw new Error('zip0 id 格式非法（应为 源:视频id）');
-  return { src: m[1], vid: m[2] };
+/** 解析内部 id：支持 "src:id" 与 "src:id~src:id~..." 两种形式 */
+function parseCandidates(id) {
+  const out = [];
+  for (const part of String(id || '').split('~')) {
+    const m = /^([A-Za-z0-9_-]+):(\d+)$/.exec(part.trim());
+    if (!m) continue;
+    const item = { src: m[1].toLowerCase(), vid: m[2] };
+    if (!out.some((x) => x.src === item.src && x.vid === item.vid)) out.push(item);
+  }
+  if (!out.length) throw new Error('zip0 id 格式非法（应为 源:视频id）');
+  return out;
 }
 
 /** 从 watch 页 SSR 传输流里抠出结构化字段 */
@@ -66,11 +91,11 @@ function extractFromWatch(html) {
   };
 }
 
-/** 归一化：去空白/标点、统一小写，用于相关性判断 */
+/** 归一化：去空白/标点、统一小写，用于合并同一部剧的不同采集源 */
 function normTitle(s) {
   return String(s || '')
     .toLowerCase()
-    .replace(/[\s:：·・'’"“”（）()【】\[\]《》【】,，。.!！?？]+/g, '');
+    .replace(/[\s:：·・'’"“”（）()【】\[\]《》,，。.!！?？]+/g, '');
 }
 
 /**
@@ -106,6 +131,12 @@ function kwVariant(kw) {
   return normTitle(v).length >= 2 ? v : '';
 }
 
+function trimCache(map, max) {
+  if (map.size <= max) return;
+  const oldest = [...map.entries()].sort((a, b) => a[1].ts - b[1].ts).slice(0, map.size - max);
+  for (const [k] of oldest) map.delete(k);
+}
+
 async function queryApi(kw) {
   const url =
     BASE + '/api/videos/search?query=' + encodeURIComponent(kw) + '&page=1&limit=40';
@@ -128,22 +159,20 @@ async function queryApi(kw) {
     let vid = '';
     try {
       const u = new URL(v.url);
-      src = u.searchParams.get('source') || '';
+      src = (u.searchParams.get('source') || '').toLowerCase();
       vid = u.searchParams.get('id') || '';
     } catch (e) {
       /* url 字段缺失或非法，跳过 */
     }
     if (!src || !vid) continue;
-    // 上游源名放最前，同名影片不同采集源（mdzy/bfzy/...）可区分、可当备选线路
-    const note = [src.toUpperCase(), v.remarks, v.score && v.score !== '0.0' ? v.score + '分' : '', v.category]
-      .filter(Boolean)
-      .join(' · ');
     out.push({
       source: 'zip0',
-      id: src + ':' + vid,
+      src,
+      vid,
       title: v.title || '未命名',
-      pic: '', // 搜索 API 不带海报；进详情后有
-      note,
+      remarks: v.remarks || '',
+      score: v.score || '',
+      category: v.category || '',
       actors: v.actors || '',
       year: v.year || '',
       episodeCount: v.episodeCount || 0,
@@ -152,35 +181,147 @@ async function queryApi(kw) {
   return out;
 }
 
+/**
+ * 把同一部剧的多个采集源合并成一条搜索结果：
+ *  - key = 归一化标题 + 年份，同年同名才合并（不同年份的翻拍分开）
+ *  - 同组里如果既有正片又有预告片，丢掉预告片，避免用预告片当默认线路
+ *  - 主项取集数最多的那个源，保证默认线路尽量完整
+ *  - 合并后的 id 用 ~ 串联所有候选源，详情里逐条展开成线路
+ */
+function mergeByTitle(list) {
+  const groups = new Map();
+  for (const it of list) {
+    const key = normTitle(it.title) + '|' + (it.year || '');
+    let g = groups.get(key);
+    if (!g) {
+      g = [];
+      groups.set(key, g);
+    }
+    // 同一个采集源重复出现只保留一条
+    if (!g.some((x) => x.src === it.src)) g.push(it);
+  }
+
+  const out = [];
+  for (const g of groups.values()) {
+    const noTrailer = g.filter((x) => !/预告/.test(x.remarks));
+    const picked = (noTrailer.length ? noTrailer : g).slice();
+    picked.sort((a, b) => (b.episodeCount || 0) - (a.episodeCount || 0));
+
+    const main = picked[0];
+    const id = picked.map((x) => x.src + ':' + x.vid).join('~');
+    // 卡片角标位置很窄：多线路只标「N 条线路」，单线路保留原来的「源名 · 状态」
+    const note =
+      picked.length > 1
+        ? picked.length + ' 条线路'
+        : [main.src.toUpperCase(), main.remarks].filter(Boolean).join(' · ');
+
+    out.push({
+      source: 'zip0',
+      id,
+      title: main.title,
+      pic: '', // 搜索 API 不带海报；进详情后有
+      note,
+      actors: main.actors,
+      year: main.year,
+      episodeCount: main.episodeCount,
+    });
+  }
+  return out;
+}
+
 async function search(kw) {
   const list = await queryApi(kw);
   const hits = relevant(list, kw);
-  if (hits.length) return hits;
+  if (hits.length) return mergeByTitle(hits);
 
   // 第一轮零命中：用去掉季数的变体词重查一次（网页搜索能匹配"庆余年2"→"第二季"，这里补齐）
   const variant = kwVariant(kw);
   if (variant && variant !== normTitle(kw)) {
     const list2 = await queryApi(variant);
-    return relevant(list2, kw);
+    return mergeByTitle(relevant(list2, kw));
   }
   return [];
 }
 
-async function detail(id) {
-  const { src, vid } = parseId(id);
+/** 拉取某条线路（采集源）的 watch 页，同一线路并发去重 + 30 分钟缓存 */
+function loadWatch(src, vid) {
   const key = src + ':' + vid;
-  const hit = detailCache.get(key);
-  if (hit && Date.now() - hit.ts < DETAIL_CACHE_TTL) return hit.data;
+  const hit = watchCache.get(key);
+  if (hit && Date.now() - hit.ts < WATCH_TTL) return Promise.resolve(hit.data);
 
-  const url = BASE + '/watch?source=' + encodeURIComponent(src) + '&id=' + vid + '&episode=1';
-  const html = await getText(url, {
+  const running = watchInflight.get(key);
+  if (running) return running;
+
+  const url = BASE + '/watch?source=' + encodeURIComponent(src) + '&id=' + encodeURIComponent(vid) + '&episode=1';
+  const p = getText(url, {
     headers: { Referer: BASE + '/', Accept: 'text/html' },
-    timeout: 20000,
-    retry: 2,
-  });
-  const d = extractFromWatch(html);
-  if (!d.episodes.length) throw new Error('没有解析到分集，可能已下架');
+    timeout: 15000,
+    retry: 1,
+  })
+    .then((html) => {
+      const d = extractFromWatch(html);
+      if (!d.episodes.length) throw new Error('这条线路没有解析到分集');
+      watchCache.set(key, { ts: Date.now(), data: d });
+      trimCache(watchCache, WATCH_CACHE_MAX);
+      return d;
+    })
+    .finally(() => watchInflight.delete(key));
 
+  watchInflight.set(key, p);
+  return p;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** 首个成功的线路：详情先拿最快的一条出来，不等慢源 */
+function firstSuccess(promises) {
+  return new Promise((resolve, reject) => {
+    let left = promises.length;
+    if (!left) return reject(new Error('没有可用的线路'));
+    for (const p of promises) {
+      p.then(
+        (v) => {
+          if (v) resolve(v);
+          else if (--left === 0) reject(new Error('没有解析到分集，可能已下架'));
+        },
+        () => {
+          if (--left === 0) reject(new Error('没有解析到分集，可能已下架'));
+        }
+      );
+    }
+  });
+}
+
+/**
+ * 详情：并行拉所有采集源的 watch 页，但只等第一条成功的主线，
+ * 其余线路最多再等 LINE_GRACE_MS，没赶上的先用主线集数占位。
+ * 这样 8 条线路的剧也能在 2~4 秒内打开，而不是等最慢的那条。
+ */
+async function detail(id) {
+  const key = String(id || '');
+  const cached = detailCache.get(key);
+  if (cached && Date.now() - cached.ts < DETAIL_CACHE_TTL) return cached.data;
+
+  const cands = parseCandidates(key).slice(0, MAX_LINES);
+  const pending = cands.map((c, i) =>
+    loadWatch(c.src, c.vid).then(
+      (d) => ({ pid: i, src: c.src, d }),
+      () => null
+    )
+  );
+  const got = new Map();
+  pending.forEach((p, i) => {
+    p.then((v) => {
+      if (v) got.set(i, v);
+    }, () => {});
+  });
+
+  const first = await firstSuccess(pending);
+  await Promise.race([Promise.all(pending), sleep(LINE_GRACE_MS)]);
+
+  const d = first.d;
   const meta = {};
   if (d.remarks) meta['状态'] = d.remarks;
   if (d.year) meta['年代'] = d.year;
@@ -191,40 +332,54 @@ async function detail(id) {
   if (d.director) meta['导演'] = d.director;
   if (d.score && d.score !== '0.0') meta['评分'] = d.score;
 
+  // 主线排第一（默认选中），其余按候选顺序；pid 始终是候选下标，
+  // 这样 resolve(id, pid) 能直接找回对应的采集源。
+  const order = [first.pid].concat(cands.map((_, i) => i).filter((i) => i !== first.pid));
+  const groups = order.map((i) => {
+    const v = got.get(i);
+    const eps = v ? v.d.episodes : d.episodes;
+    return {
+      pid: i,
+      name: 'ZIP0 · ' + cands[i].src.toUpperCase(),
+      episodes: eps.map((e, k) => ({ epid: k, name: e.name })),
+      // 还没拉到分集的线路先占位，点它时 resolve 会等这一次拉取完成
+      pending: !v,
+    };
+  });
+
   const data = {
     source: 'zip0',
     id: key,
     title: d.title || '未命名',
     pic: d.poster,
     meta,
-    groups: [
-      {
-        pid: 0,
-        name: 'ZIP0 · ' + src,
-        episodes: d.episodes.map((e, i) => ({ epid: i, name: e.name, m3u8: e.url })),
-      },
-    ],
-    url,
+    groups,
+    url:
+      BASE +
+      '/watch?source=' +
+      encodeURIComponent(cands[first.pid].src) +
+      '&id=' +
+      encodeURIComponent(cands[first.pid].vid) +
+      '&episode=1',
   };
-  detailCache.set(key, { ts: Date.now(), data });
-  if (detailCache.size > DETAIL_CACHE_MAX) {
-    const oldest = [...detailCache.entries()].sort((a, b) => a[1].ts - b[1].ts)[0];
-    if (oldest) detailCache.delete(oldest[0]);
+
+  // 有线路还没拉完时不缓存，避免把占位集数固化 30 分钟
+  if (!groups.some((g) => g.pending)) {
+    detailCache.set(key, { ts: Date.now(), data });
+    trimCache(detailCache, DETAIL_CACHE_MAX);
   }
   return data;
 }
 
-/** m3u8 在详情阶段已拿全：查缓存，缓存没有就现拉一次详情 */
+/** 按 pid（线路，即候选采集源下标）+ epid（集数）取真实播放地址 */
 async function resolve(id, pid, epid) {
-  const { src, vid } = parseId(id);
-  const key = src + ':' + vid;
-  let data = null;
-  const hit = detailCache.get(key);
-  if (hit && Date.now() - hit.ts < DETAIL_CACHE_TTL) data = hit.data;
-  if (!data) data = await detail(id);
-  const ep = data.groups[0] && data.groups[0].episodes[epid];
-  if (!ep || !ep.m3u8) throw new Error('没有这一集的播放地址');
-  return { m3u8: ep.m3u8, player: '' };
+  const cands = parseCandidates(id);
+  const idx = parseInt(pid, 10);
+  const c = (Number.isInteger(idx) && cands[idx]) || cands[0];
+  const d = await loadWatch(c.src, c.vid);
+  const ep = d.episodes[parseInt(epid, 10) || 0];
+  if (!ep) throw new Error('这条线路只有 ' + d.episodes.length + ' 集，请换一条线路');
+  return { m3u8: ep.url, player: '' };
 }
 
 module.exports = {
@@ -234,4 +389,5 @@ module.exports = {
   search,
   detail,
   resolve,
+  _parseCandidates: parseCandidates,
 };
