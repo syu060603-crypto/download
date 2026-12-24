@@ -36,7 +36,8 @@ function siteCandidates() {
     const u = new URL(SITE);
     const bare = u.hostname.replace(/^www\./, '');
     out.push(u.protocol + '//' + bare);
-    out.push(u.protocol + '//m.' + bare);
+    // m. 子域名已死（2026-12-24 实测首页 404），不再作为候选，
+    // 否则搜索兜底会试到它，把 404 抛给界面。
   } catch (e) {
     /* noop */
   }

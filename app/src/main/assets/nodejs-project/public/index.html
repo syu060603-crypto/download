@@ -637,7 +637,7 @@ html[data-theme="dark"] .act.dan{border-color:#5a2a2d}
           (okSrc.length ? ' · ' + okSrc.map(function (s) { return s.name + ' ' + s.count; }).join(' / ') : '') +
           (errSrc.length ? ' · ' + errSrc.map(function (s) { return s.name + ' 失败'; }).join('、') : '') +
           (d.stale ? '（离线缓存）' : '')
-        : (errSrc.length ? errSrc[0].error : '');
+        : ''; // 搜不到就直接返回空：不把单源的原始报错（如 HTTP 404）顶到主提示位，空状态页已有“没有找到”说明；有结果时失败的源仍在“找到 N 个结果 · XX 失败”里轻提示
       if (!list.length) {
         emptyState('🔍', '没有找到「' + kw + '」', '换个关键词试试，或用更短的剧名。', true);
         return;

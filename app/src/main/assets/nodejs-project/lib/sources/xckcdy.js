@@ -28,7 +28,11 @@ async function search(kw) {
         continue;
       }
       const results = parser.parseSearch(html, base);
-      if (results.length || /没有找到|暂无/i.test(html)) {
+      // 搜索页正常返回 200 就是有效结果：0 条直接返回空，不要当成异常
+      // 再去试下一个候选域名。旧逻辑只认“没有找到/暂无”，空结果页
+      // （标题是 "" 的搜索结果）会被误判，兜底试到已死的 m. 域名，
+      // 最后把 m. 的 404 抛给界面，盖住了真正的“搜不到”。
+      if (results.length || /没有找到|暂无|搜索结果/i.test(html)) {
         return results.map((r) => ({
           source: 'xckcdy',
           id: r.vid,
