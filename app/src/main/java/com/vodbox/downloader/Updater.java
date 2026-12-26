@@ -27,9 +27,6 @@ import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -45,20 +42,27 @@ import java.util.concurrent.Executors;
 /**
  * App 自更新：从 public GitHub 仓库的 latest Release 取版本号与 APK 直链。
  *
- * 流程：check() 读 releases/latest → 比较本机 versionCode → 有新版则弹窗 →
+ * 流程：check() 请求 github.com/.../releases/latest，跟随重定向拿到
+ *       .../releases/tag/<版本号> → 比较本机 versionCode → 有新版则弹窗 →
  *       downloadAndInstall() 下载到私有目录 → FileProvider 授权 → 系统安装器。
  *
  * 注意：
- *  - 只接受 tag 为纯数字、且带 .apk 附件的 Release，避免误用别的 tag；
+ *  - 不走 api.github.com：匿名 API 每小时每 IP 只有 60 次，手机走运营商
+ *    出口 IP 是多人共用的，很容易撞上限流报 403；网页重定向不走 API 限流；
+ *  - 只接受 tag 为纯数字的 Release，下载地址按 vodbox-<tag>.apk 固定格式拼接；
+ *  - 网页重定向拿不到 Release 说明文字，新版弹窗只显示版本号，不显示更新内容；
  *  - 安装最后一步必须用户手点（Android 不允许静默安装，除非系统签名/root）；
  *  - Android 8+ 首次需要「安装未知应用」授权，代码会引导去设置页。
  */
 public final class Updater {
     private static final String TAG = "VodUpdater";
 
-    // 公开仓库，无需 token；API 匿名调用有频率限制（约 60 次/小时），启动检查一次足够
-    private static final String API_LATEST =
-            "https://api.github.com/repos/syu060603-crypto/download/releases/latest";
+    // 网页版 latest：302 跳到 .../releases/tag/<版本号>，不走 API 限流
+    private static final String WEB_LATEST =
+            "https://github.com/syu060603-crypto/download/releases/latest";
+    // APK 附件固定命名 vodbox-<tag>.apk（1039/1040/1041 三个 Release 均如此）
+    private static final String DOWNLOAD_URL_FMT =
+            "https://github.com/syu060603-crypto/download/releases/download/%s/vodbox-%s.apk";
 
     private static final ExecutorService POOL = Executors.newSingleThreadExecutor();
 
@@ -128,46 +132,29 @@ public final class Updater {
     public static void check(Activity activity, CheckCallback cb) {
         POOL.execute(() -> {
             try {
-                HttpURLConnection cn = (HttpURLConnection) new URL(API_LATEST).openConnection();
+                HttpURLConnection cn = (HttpURLConnection) new URL(WEB_LATEST).openConnection();
+                cn.setInstanceFollowRedirects(true);
                 cn.setConnectTimeout(12000);
                 cn.setReadTimeout(12000);
-                cn.setRequestProperty("Accept", "application/vnd.github+json");
                 cn.setRequestProperty("User-Agent", "VodBox-Updater");
                 int sc = cn.getResponseCode();
                 if (sc != 200) {
                     cn.disconnect();
-                    throw new IllegalStateException("HTTP " + sc + "（仓库不可访问？）");
+                    throw new IllegalStateException("检查更新失败 HTTP " + sc + "，稍后再试");
                 }
-                String body;
-                try (InputStream in = new BufferedInputStream(cn.getInputStream())) {
-                    body = new String(readAll(in), "UTF-8");
-                }
+                // 跟随重定向后的最终地址形如 .../releases/tag/1041，取最后一段当版本号
+                String finalUrl = cn.getURL().toString();
                 cn.disconnect();
-
-                JSONObject j = new JSONObject(body);
-                String tag = j.optString("tag_name", "");
+                String tag = finalUrl.substring(finalUrl.lastIndexOf('/') + 1).trim();
                 int remote;
                 try {
-                    remote = Integer.parseInt(tag.trim());
+                    remote = Integer.parseInt(tag);
                 } catch (NumberFormatException e) {
                     throw new IllegalStateException("Release tag 不是数字：" + tag);
                 }
-                String notes = j.optString("body", "");
-
-                // 取第一个 .apk 附件
-                String url = null;
-                JSONArray assets = j.optJSONArray("assets");
-                if (assets != null) {
-                    for (int i = 0; i < assets.length(); i++) {
-                        JSONObject a = assets.getJSONObject(i);
-                        String name = a.optString("name", "");
-                        if (name.toLowerCase().endsWith(".apk")) {
-                            url = a.optString("browser_download_url", null);
-                            break;
-                        }
-                    }
-                }
-                if (url == null) throw new IllegalStateException("Release 里没有 APK 附件");
+                // 网页重定向拿不到 Release 说明，弹窗只显示版本号
+                String notes = "";
+                String url = String.format(java.util.Locale.US, DOWNLOAD_URL_FMT, tag, tag);
 
                 int local = currentVersionCode(activity);
                 final Info info = new Info(remote, tag, url, notes);
@@ -559,13 +546,5 @@ public final class Updater {
             dismissProgress();
             Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
         });
-    }
-
-    private static byte[] readAll(InputStream in) throws Exception {
-        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-        return bos.toByteArray();
     }
 }
